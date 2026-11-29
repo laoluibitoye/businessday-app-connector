@@ -58,9 +58,7 @@ class BD_Newsletter_Api
             $descriptions = function_exists('bday_newsletter_setting')
                 ? (array) bday_newsletter_setting('list_descriptions', [])
                 : [];
-            $visible = function_exists('bday_newsletter_setting')
-                ? (array) bday_newsletter_setting('visible_lists', [])
-                : [];
+            $visible = self::visibleListIds();
 
             $items = [];
             foreach ($lists as $list) {
@@ -68,7 +66,10 @@ class BD_Newsletter_Api
                 if ($id === '') {
                     continue;
                 }
-                if (!empty($visible) && !in_array($id, $visible, true)) {
+                // Same rule as the website: only lists ticked under "Visible lists". The theme stores
+                // those IDs as integers; this used to compare them strictly against the string $id,
+                // which never matched, so the app got an empty list whenever any list was ticked.
+                if (!in_array((int) $id, $visible, true)) {
                     continue;
                 }
                 $items[] = [
@@ -87,10 +88,49 @@ class BD_Newsletter_Api
         return $response;
     }
 
+    /** @return int[] The theme's "Visible lists" setting. */
+    private static function visibleListIds(): array
+    {
+        return function_exists('bday_newsletter_setting')
+            ? array_map('intval', (array) bday_newsletter_setting('visible_lists', []))
+            : [];
+    }
+
+    /**
+     * Soft throttle in transients. Same limits as the website's signup handler: a loose per-IP
+     * ceiling (REMOTE_ADDR may be a shared Cloudflare edge address) and a tight per-email limit.
+     */
+    private static function rateLimited(string $bucket, int $max, int $window): bool
+    {
+        $key = 'bd_app_nl_rl_' . md5($bucket);
+        $count = (int) get_transient($key);
+        if ($count >= $max) {
+            return true;
+        }
+        set_transient($key, $count + 1, $window);
+        return false;
+    }
+
+    /**
+     * Add-only. Each call adds the email to the visible lists it names and never removes it from
+     * any list.
+     *
+     * `detach_lists` is still accepted, so app builds that send it keep working, but it is
+     * ignored. The app starts with every list ticked and sends each unticked one as a detach, for
+     * whatever email was typed. So a reader signing up for one newsletter was removed from all
+     * the others, and anyone could take any address off every list. Lists not ticked under
+     * "Visible lists" are dropped too; this route used to pass any list ID through, internal
+     * lists included. Unsubscribing belongs to the signed-in account flow and to the unsubscribe
+     * link in FluentCRM's own emails.
+     */
     public function handleSubscribe(WP_REST_Request $request): WP_REST_Response
     {
         if (!function_exists('bday_newsletter_api_request')) {
             return new WP_REST_Response(['message' => 'Newsletter signup is not configured.'], 503);
+        }
+
+        if (self::rateLimited('ip:' . (string) ($_SERVER['REMOTE_ADDR'] ?? ''), 30, MINUTE_IN_SECONDS)) {
+            return new WP_REST_Response(['message' => 'Too many attempts. Please wait a moment and try again.'], 429);
         }
 
         $email = sanitize_email((string) $request->get_param('email'));
@@ -98,13 +138,13 @@ class BD_Newsletter_Api
             return new WP_REST_Response(['message' => 'Enter a valid email address.'], 400);
         }
 
-        $lists = (array) $request->get_param('lists');
-        $lists = array_values(array_filter(array_map('sanitize_text_field', $lists)));
+        if (self::rateLimited('email:' . strtolower($email), 5, 10 * MINUTE_IN_SECONDS)) {
+            return new WP_REST_Response(['message' => 'Too many attempts. Please wait a few minutes and try again.'], 429);
+        }
 
-        $detachLists = (array) $request->get_param('detach_lists');
-        $detachLists = array_values(array_filter(array_map('sanitize_text_field', $detachLists)));
-
-        if (empty($lists) && empty($detachLists)) {
+        $requested = array_map('intval', (array) $request->get_param('lists'));
+        $lists = array_values(array_intersect(self::visibleListIds(), $requested));
+        if (empty($lists)) {
             return new WP_REST_Response(['message' => 'Choose at least one newsletter.'], 400);
         }
 
@@ -115,7 +155,7 @@ class BD_Newsletter_Api
             'first_name' => $firstName,
             'last_name' => '',
             'lists' => $lists,
-            'detach_lists' => $detachLists,
+            'detach_lists' => [],
         ]);
 
         if (is_wp_error($result)) {
